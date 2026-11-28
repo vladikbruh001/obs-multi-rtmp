@@ -20,6 +20,86 @@
 
 #define ConfigSection "obs-multi-rtmp"
 
+#include <obs-config.h>
+#include <util/platform.h>
+#include <fstream>
+
+// === Доработка: проверка версии OBS и номер версии в панели ===
+namespace {
+// Версия OBS, под которую плагин собран (берётся из заголовков libobs во время сборки)
+constexpr uint32_t kBuiltObsMajor = LIBOBS_API_MAJOR_VER;
+constexpr uint32_t kBuiltObsMinor = LIBOBS_API_MINOR_VER;
+constexpr uint32_t kBuiltObsPatch = LIBOBS_API_PATCH_VER;
+
+QString BuiltObsVersionString()
+{
+    return QString("%1.%2.%3").arg(kBuiltObsMajor).arg(kBuiltObsMinor).arg(kBuiltObsPatch);
+}
+
+QString RuntimeObsVersionString()
+{
+    return QString::fromUtf8(obs_get_version_string());
+}
+
+// Отличается ли OBS, в котором мы запущены, по major/minor от того, под который собраны
+bool RuntimeObsDiffers()
+{
+    const uint32_t v = obs_get_version();
+    const uint32_t major = (v >> 24) & 0xff;
+    const uint32_t minor = (v >> 16) & 0xff;
+    return major != kBuiltObsMajor || minor != kBuiltObsMinor;
+}
+
+std::string VersionMarkerPath()
+{
+    char* p = obs_module_config_path("version-warned.txt");
+    std::string s = p ? p : "";
+    bfree(p);
+    return s;
+}
+
+std::string ReadWarnedVersion()
+{
+    std::ifstream f(std::filesystem::u8path(VersionMarkerPath()));
+    std::string v;
+    std::getline(f, v);
+    return v;
+}
+
+void WriteWarnedVersion(const std::string& v)
+{
+    char* dir = obs_module_config_path("");
+    if (dir) {
+        os_mkdirs(dir);
+        bfree(dir);
+    }
+    std::ofstream f(std::filesystem::u8path(VersionMarkerPath()), std::ios::trunc);
+    f << v;
+}
+
+// Показывает предупреждение один раз для каждой новой версии OBS
+void CheckObsVersionAndWarn(QWidget* parent)
+{
+    if (!RuntimeObsDiffers())
+        return;
+
+    const std::string runtime = obs_get_version_string();
+    blog(LOG_WARNING, "[obs-multi-rtmp] built for OBS %s, running on OBS %s - possible incompatibility",
+         BuiltObsVersionString().toUtf8().constData(), runtime.c_str());
+
+    if (ReadWarnedVersion() == runtime)
+        return; // уже предупреждали об этой версии
+
+    QMessageBox::warning(parent, QString::fromUtf8(obs_module_text("VersionWarning.Title")),
+                         QString::fromUtf8(obs_module_text("VersionWarning.Text"))
+                             .arg(QString::fromUtf8(PLUGIN_VERSION))
+                             .arg(BuiltObsVersionString())
+                             .arg(RuntimeObsVersionString()));
+    WriteWarnedVersion(runtime);
+}
+} // namespace
+// === конец доработки ===
+
 static class GlobalServiceImpl : public GlobalService
 {
 public:
@@ -290,6 +370,16 @@ public:
             label->setTextInteractionFlags(Qt::TextBrowserInteraction);
             label->setOpenExternalLinks(true);
             layout_->addWidget(label);
+        }
+
+        {
+            // Доработка: номер версии плагина и версия OBS, под которую он собран
+            auto verLabel = new QLabel(QString("obs-multi-rtmp v%1 - OBS %2")
+                                           .arg(QString::fromUtf8(PLUGIN_VERSION))
+                                           .arg(BuiltObsVersionString()),
+                                       container_);
+            verLabel->setStyleSheet("color: gray;");
+            layout_->addWidget(verLabel);
         }
 
         scroll_.setWidgetResizable(true);
@@ -620,7 +710,12 @@ bool obs_module_load()
             for(auto x: dock->GetAllPushWidgets())
                 x->OnOBSEvent(event);
 
-            if (event == obs_frontend_event::OBS_FRONTEND_EVENT_EXIT)
+            if (event == obs_frontend_event::OBS_FRONTEND_EVENT_FINISHED_LOADING)
+            {
+                // Доработка: предупреждение о несовпадении версии OBS
+                CheckObsVersionAndWarn((QWidget*)obs_frontend_get_main_window());
+            }
+            else if (event == obs_frontend_event::OBS_FRONTEND_EVENT_EXIT)
             {   
                 dock->SaveConfig();
             }
